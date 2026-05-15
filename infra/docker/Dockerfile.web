@@ -1,0 +1,29 @@
+FROM node:22-bookworm-slim AS build
+WORKDIR /repo
+ENV PNPM_HOME="/pnpm"
+ENV PATH="$PNPM_HOME:$PATH"
+RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY packages ./packages
+COPY apps ./apps
+COPY tsconfig.base.json eslint.config.mjs ./
+
+ARG NEXT_PUBLIC_GATEWAY_WS
+ARG NEXT_PUBLIC_GATEWAY_HTTP
+ARG NEXT_PUBLIC_GATEWAY_TOKEN
+ENV NEXT_PUBLIC_GATEWAY_WS=$NEXT_PUBLIC_GATEWAY_WS
+ENV NEXT_PUBLIC_GATEWAY_HTTP=$NEXT_PUBLIC_GATEWAY_HTTP
+ENV NEXT_PUBLIC_GATEWAY_TOKEN=$NEXT_PUBLIC_GATEWAY_TOKEN
+ENV DATABASE_URL=postgresql://hal:hal@localhost:5432/hal?schema=public
+
+RUN pnpm install --frozen-lockfile
+RUN pnpm --filter @hal/db exec prisma generate --schema=packages/db/prisma/schema.prisma
+RUN pnpm --filter @hal/web build
+
+FROM node:22-bookworm-slim AS runner
+WORKDIR /repo
+ENV NODE_ENV=production
+COPY --from=build /repo /repo
+EXPOSE 3000
+CMD ["pnpm", "--filter", "@hal/web", "start"]

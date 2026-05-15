@@ -1,0 +1,23 @@
+{
+  "name": "hal-agent-harness",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "build": "pnpm -r run build",
+    "dev": "pnpm run --parallel dev:web dev:gateway dev:worker",
+    "dev:web": "pnpm --filter @hal/web dev",
+    "dev:gateway": "pnpm --filter @hal/gateway dev",
+    "dev:worker": "pnpm --filter @hal/worker dev",
+    "lint": "pnpm -r run lint",
+    "test": "pnpm -r run test",
+    "db:generate": "pnpm --filter @hal/db exec prisma generate --schema=./prisma/schema.prisma",
+    "db:migrate": "pnpm --filter @hal/db exec prisma migrate dev --schema=./prisma/schema.prisma",
+    "db:push": "pnpm --filter @hal/db exec prisma db push --schema=./prisma/schema.prisma"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.18.0",
+    "eslint": "^9.18.0",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.21.0"
+  }
+}

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: hal
+          POSTGRES_PASSWORD: hal
+          POSTGRES_DB: hal
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U hal -d hal"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgresql://hal:hal@localhost:5432/hal?schema=public
+      REDIS_URL: redis://localhost:6379
+      CI: "true"
+      SKIP_BROWSER_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - run: pnpm install
+      - run: pnpm db:generate
+      - run: pnpm --filter @hal/db exec prisma migrate deploy --schema=./prisma/schema.prisma
+      - run: pnpm --filter @hal/db exec prisma db seed --schema=./prisma/schema.prisma
+      - run: pnpm -r run build
+      - run: pnpm -r run test

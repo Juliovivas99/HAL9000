@@ -1,0 +1,66 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: hal
+      POSTGRES_PASSWORD: hal
+      POSTGRES_DB: hal
+    ports:
+      - "5432:5432"
+    volumes:
+      - hal_pg:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  gateway:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.gateway
+    environment:
+      DATABASE_URL: postgresql://hal:hal@postgres:5432/hal?schema=public
+      REDIS_URL: redis://redis:6379
+      GATEWAY_PORT: "3333"
+      GATEWAY_TOKEN: dev-token
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AGENT_DEFAULT_PROVIDER: ${AGENT_DEFAULT_PROVIDER:-openai}
+      AGENT_DEFAULT_MODEL: ${AGENT_DEFAULT_MODEL:-gpt-4o-mini}
+      VOICE_TTS_PROVIDER: ${VOICE_TTS_PROVIDER:-mock}
+      VOICE_STT_PROVIDER: ${VOICE_STT_PROVIDER:-mock}
+    ports:
+      - "3333:3333"
+    depends_on:
+      - postgres
+      - redis
+
+  worker:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.worker
+    environment:
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      - redis
+
+  web:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.web
+      args:
+        NEXT_PUBLIC_GATEWAY_WS: ws://localhost:3333/ws
+        NEXT_PUBLIC_GATEWAY_HTTP: http://localhost:3333
+        NEXT_PUBLIC_GATEWAY_TOKEN: dev-token
+    environment:
+      NEXT_PUBLIC_GATEWAY_WS: ws://localhost:3333/ws
+      NEXT_PUBLIC_GATEWAY_HTTP: http://localhost:3333
+      NEXT_PUBLIC_GATEWAY_TOKEN: dev-token
+    ports:
+      - "3000:3000"
+    depends_on:
+      - gateway
+
+volumes:
+  hal_pg:

@@ -1,0 +1,113 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model AgentSession {
+  id        String   @id @default(uuid()) @db.Uuid
+  title     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  messages        Message[]
+  events          AgentEventLog[]
+  tasks           Task[]
+  browserSessions BrowserSession[]
+  recordings      SessionRecording[]
+}
+
+model Message {
+  id        String   @id @default(uuid()) @db.Uuid
+  sessionId String   @db.Uuid
+  role      String
+  content   String   @db.Text
+  createdAt DateTime @default(now())
+
+  session AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt])
+}
+
+model AgentEventLog {
+  id        String   @id @default(uuid()) @db.Uuid
+  sessionId String   @db.Uuid
+  seq       Int
+  runId     String?  @db.Uuid
+  type      String
+  payload   Json
+  createdAt DateTime @default(now())
+
+  session AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, seq])
+  @@index([sessionId, seq])
+}
+
+model Task {
+  id          String    @id @default(uuid()) @db.Uuid
+  sessionId   String    @db.Uuid
+  bullJobId   String?
+  name        String
+  status      String
+  progress    Float?
+  detail      String?   @db.Text
+  payload     Json?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  completedAt DateTime?
+
+  session AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, status])
+}
+
+model BrowserSession {
+  id               String    @id @default(uuid()) @db.Uuid
+  sessionId        String    @db.Uuid
+  label            String?
+  lastUrl          String?
+  storageStateJson Json?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  session AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId])
+}
+
+model SessionRecording {
+  id        String   @id @default(uuid()) @db.Uuid
+  sessionId String   @db.Uuid
+  label     String?
+  startedAt DateTime @default(now())
+  endedAt   DateTime?
+  metadata  Json?
+
+  session AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+}
+
+model PromptTemplate {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @unique
+  description String?
+  template    String   @db.Text
+  variables   Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model Persona {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @unique
+  description String?
+  systemPrompt String  @db.Text
+  model       String?
+  provider    String?
+  toolsAllowlist Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}

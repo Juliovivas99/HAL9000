@@ -1,0 +1,18 @@
+FROM mcr.microsoft.com/playwright:v1.50.0-jammy
+WORKDIR /repo
+ENV PNPM_HOME="/pnpm"
+ENV PATH="$PNPM_HOME:$PATH"
+RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY packages ./packages
+COPY apps ./apps
+COPY tsconfig.base.json eslint.config.mjs ./
+
+ENV DATABASE_URL=postgresql://hal:hal@localhost:5432/hal?schema=public
+
+RUN pnpm install --frozen-lockfile
+RUN pnpm --filter @hal/db exec prisma generate --schema=packages/db/prisma/schema.prisma
+RUN pnpm --filter @hal/browser-runtime --filter @hal/worker build
+
+CMD ["node", "apps/worker/dist/index.js"]

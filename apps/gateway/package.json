@@ -1,0 +1,29 @@
+{
+  "name": "@hal/gateway",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "test": "node -e \"console.log('gateway: no unit tests')\""
+  },
+  "dependencies": {
+    "@hal/agent-core": "workspace:*",
+    "@hal/browser-runtime": "workspace:*",
+    "@hal/db": "workspace:*",
+    "@hal/events": "workspace:*",
+    "bullmq": "^5.34.10",
+    "ioredis": "^5.4.2",
+    "pino": "^9.6.0",
+    "uuid": "^11.0.5",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.7",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}
