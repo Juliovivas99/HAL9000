@@ -3,14 +3,8 @@ import { nextEventSeq } from "@hal/db";
 import { emitEvent, persistAndBroadcast } from "./eventPipeline.js";
 
 type Publish = (channel: string, message: string) => Promise<number>;
-type Broadcast = (sessionId: string, raw: string) => void;
 
-async function emitAudioChunk(
-  sessionId: string,
-  dataBase64: string,
-  redisPublish: Publish,
-  broadcast: Broadcast
-) {
+async function emitAudioChunk(sessionId: string, dataBase64: string, redisPublish: Publish) {
   const seq = await nextEventSeq(sessionId);
   const event = AgentEventSchema.parse({
     v: 1,
@@ -20,7 +14,7 @@ async function emitAudioChunk(
     type: "audio_chunk",
     payload: { format: "mp3" as const, dataBase64 },
   });
-  await persistAndBroadcast(sessionId, event, redisPublish, broadcast);
+  await persistAndBroadcast(sessionId, event, redisPublish);
 }
 
 /** Streams MP3 chunks as `audio_chunk` events when OpenAI TTS is configured; otherwise no-op. */
@@ -29,7 +23,6 @@ export async function streamAssistantTts(input: {
   text: string;
   signal: AbortSignal;
   redisPublish: Publish;
-  broadcast: Broadcast;
 }) {
   const provider = process.env.VOICE_TTS_PROVIDER ?? "mock";
   if (!input.text.trim()) return;
@@ -38,8 +31,7 @@ export async function streamAssistantTts(input: {
     await emitEvent(
       input.sessionId,
       { type: "system", payload: { message: "tts_mock_skipped", level: "info" } },
-      input.redisPublish,
-      input.broadcast
+      input.redisPublish
     );
     return;
   }
@@ -70,8 +62,7 @@ export async function streamAssistantTts(input: {
           type: "error",
           payload: { code: "tts_http", message: `openai tts failed: ${res.status}` },
         },
-        input.redisPublish,
-        input.broadcast
+        input.redisPublish
       );
       return;
     }
@@ -90,12 +81,12 @@ export async function streamAssistantTts(input: {
       while (buffer.length >= chunkSize) {
         const slice = buffer.slice(0, chunkSize);
         buffer = buffer.slice(chunkSize);
-        await emitAudioChunk(input.sessionId, Buffer.from(slice).toString("base64"), input.redisPublish, input.broadcast);
+        await emitAudioChunk(input.sessionId, Buffer.from(slice).toString("base64"), input.redisPublish);
       }
       if (done) break;
     }
     if (buffer.length > 0) {
-      await emitAudioChunk(input.sessionId, Buffer.from(buffer).toString("base64"), input.redisPublish, input.broadcast);
+      await emitAudioChunk(input.sessionId, Buffer.from(buffer).toString("base64"), input.redisPublish);
     }
     const seq = await nextEventSeq(input.sessionId);
     const end = AgentEventSchema.parse({
@@ -106,6 +97,6 @@ export async function streamAssistantTts(input: {
       type: "audio_end",
       payload: {},
     });
-    await persistAndBroadcast(input.sessionId, end, input.redisPublish, input.broadcast);
+    await persistAndBroadcast(input.sessionId, end, input.redisPublish);
   }
 }

@@ -26,7 +26,7 @@ describe("runOpenAiAgentLoop", () => {
       messages: [{ role: "user", content: "hi" }],
       executeTool: async () => ({}),
       emit: (async (e) => {
-        if (e.type === "token_delta") {
+        if (e.type === "token_delta" && "text" in e.payload) {
           emitted.push(e.payload.text);
         }
       }) as import("./openaiAgent.js").EmitFn,

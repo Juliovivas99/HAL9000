@@ -9,6 +9,15 @@ import { streamAssistantTts } from "./voiceTts.js";
 
 const ttsAbortBySession = new Map<string, AbortController>();
 
+async function reportAgentPipelineError(
+  sessionId: string,
+  err: unknown,
+  redisPublish: (channel: string, message: string) => Promise<number>
+) {
+  const message = err instanceof Error ? err.message : String(err);
+  await emitEvent(sessionId, { type: "system", payload: { message, level: "error" } }, redisPublish);
+}
+
 export function abortSessionTts(sessionId: string) {
   ttsAbortBySession.get(sessionId)?.abort();
   ttsAbortBySession.delete(sessionId);
@@ -116,19 +125,13 @@ export async function handleClientMessage(input: {
   msg: Record<string, unknown>;
   sessionId: string;
   redisPublish: (channel: string, message: string) => Promise<number>;
-  broadcast: (sessionId: string, raw: string) => void;
 }) {
-  const { msg, sessionId, redisPublish, broadcast } = input;
+  const { msg, sessionId, redisPublish } = input;
   const type = String(msg.type ?? "");
 
   if (type === "tts_cancel") {
     abortSessionTts(sessionId);
-    await emitEvent(
-      sessionId,
-      { type: "system", payload: { message: "tts_cancelled", level: "info" } },
-      redisPublish,
-      broadcast
-    );
+    await emitEvent(sessionId, { type: "system", payload: { message: "tts_cancelled", level: "info" } }, redisPublish);
     return;
   }
 
@@ -141,8 +144,7 @@ export async function handleClientMessage(input: {
         type: "audio_chunk",
         payload: { format: format === "mp3" ? "mp3" : format === "opus" ? "opus" : "pcm16", dataBase64 },
       },
-      redisPublish,
-      broadcast
+      redisPublish
     );
     return;
   }
@@ -154,7 +156,7 @@ export async function handleClientMessage(input: {
         ? String(msg.mockText ?? "(mock STT) user spoke")
         : String(msg.mockText ?? "");
 
-    await emitEvent(sessionId, { type: "transcript_final", payload: { text } }, redisPublish, broadcast);
+    await emitEvent(sessionId, { type: "transcript_final", payload: { text } }, redisPublish);
 
     const runId = randomUUID();
     const providerName = (process.env.AGENT_DEFAULT_PROVIDER as "openai" | "anthropic") ?? "openai";
@@ -169,7 +171,7 @@ export async function handleClientMessage(input: {
       "You are HAL-Agent: a careful, tool-using assistant. Prefer tools for web/browser tasks. Be concise.";
 
     await prisma.message.create({ data: { sessionId, role: "user", content: `[voice] ${text}` } });
-    await emitEvent(sessionId, { type: "user_message", payload: { text } }, redisPublish, broadcast);
+    await emitEvent(sessionId, { type: "user_message", payload: { text } }, redisPublish);
 
     const emitWrapped = async (ev: Omit<AgentEvent, "seq" | "ts"> & { seq?: number; ts?: string }) => {
       const seq = await nextEventSeq(sessionId);
@@ -180,7 +182,7 @@ export async function handleClientMessage(input: {
         seq,
         ts: new Date().toISOString(),
       });
-      await persistAndBroadcast(sessionId, full, redisPublish, broadcast);
+      await persistAndBroadcast(sessionId, full, redisPublish);
     };
 
     const emitBrowserFrame = async (input: {
@@ -203,39 +205,43 @@ export async function handleClientMessage(input: {
         runId: input.runId,
         payload: input.payload,
       });
-      await persistAndBroadcast(sessionId, full, redisPublish, broadcast);
+      await persistAndBroadcast(sessionId, full, redisPublish);
     };
 
     const toolExec = createToolExecutor({ sessionId, runId, emitBrowserFrame });
 
-    const ac = new AbortController();
-    const out = await runAgentSession({
-      provider: providerName,
-      sessionId,
-      runId,
-      model,
-      systemPrompt,
-      userText: text,
-      signal: ac.signal,
-      executeTool: async (t) => toolExec({ name: t.name, args: t.args }),
-      emit: emitWrapped,
-    });
+    try {
+      const ac = new AbortController();
+      const out = await runAgentSession({
+        provider: providerName,
+        sessionId,
+        runId,
+        model,
+        systemPrompt,
+        userText: text,
+        signal: ac.signal,
+        executeTool: async (t) => toolExec({ name: t.name, args: t.args }),
+        emit: emitWrapped,
+      });
 
-    abortSessionTts(sessionId);
-    const ttsAc = new AbortController();
-    ttsAbortBySession.set(sessionId, ttsAc);
-    await streamAssistantTts({
-      sessionId,
-      text: out.lastAssistantText,
-      signal: ttsAc.signal,
-      redisPublish,
-      broadcast,
-    });
-    ttsAbortBySession.delete(sessionId);
+      abortSessionTts(sessionId);
+      const ttsAc = new AbortController();
+      ttsAbortBySession.set(sessionId, ttsAc);
+      await streamAssistantTts({
+        sessionId,
+        text: out.lastAssistantText,
+        signal: ttsAc.signal,
+        redisPublish,
+      });
 
-    await prisma.message.create({
-      data: { sessionId, role: "assistant", content: "(streamed; see events)" },
-    });
+      await prisma.message.create({
+        data: { sessionId, role: "assistant", content: "(streamed; see events)" },
+      });
+    } catch (err) {
+      await reportAgentPipelineError(sessionId, err, redisPublish);
+    } finally {
+      ttsAbortBySession.delete(sessionId);
+    }
     return;
   }
 
@@ -264,7 +270,7 @@ export async function handleClientMessage(input: {
     }
 
     await prisma.message.create({ data: { sessionId, role: "user", content: userText } });
-    await emitEvent(sessionId, { type: "user_message", payload: { text: userText } }, redisPublish, broadcast);
+    await emitEvent(sessionId, { type: "user_message", payload: { text: userText } }, redisPublish);
 
     const emitWrapped = async (ev: Omit<AgentEvent, "seq" | "ts"> & { seq?: number; ts?: string }) => {
       const seq = await nextEventSeq(sessionId);
@@ -275,7 +281,7 @@ export async function handleClientMessage(input: {
         seq,
         ts: new Date().toISOString(),
       });
-      await persistAndBroadcast(sessionId, full, redisPublish, broadcast);
+      await persistAndBroadcast(sessionId, full, redisPublish);
     };
 
     const emitBrowserFrame = async (input: {
@@ -298,44 +304,48 @@ export async function handleClientMessage(input: {
         runId: input.runId,
         payload: input.payload,
       });
-      await persistAndBroadcast(sessionId, full, redisPublish, broadcast);
+      await persistAndBroadcast(sessionId, full, redisPublish);
     };
 
     const toolExec = createToolExecutor({ sessionId, runId, emitBrowserFrame });
 
-    const ac = new AbortController();
-    const out = await runAgentSession({
-      provider: providerName,
-      sessionId,
-      runId,
-      model,
-      systemPrompt,
-      userText,
-      signal: ac.signal,
-      executeTool: async (t) => toolExec({ name: t.name, args: t.args }),
-      emit: emitWrapped,
-    });
+    try {
+      const ac = new AbortController();
+      const out = await runAgentSession({
+        provider: providerName,
+        sessionId,
+        runId,
+        model,
+        systemPrompt,
+        userText,
+        signal: ac.signal,
+        executeTool: async (t) => toolExec({ name: t.name, args: t.args }),
+        emit: emitWrapped,
+      });
 
-    abortSessionTts(sessionId);
-    const ttsAc = new AbortController();
-    ttsAbortBySession.set(sessionId, ttsAc);
-    await streamAssistantTts({
-      sessionId,
-      text: out.lastAssistantText,
-      signal: ttsAc.signal,
-      redisPublish,
-      broadcast,
-    });
-    ttsAbortBySession.delete(sessionId);
+      abortSessionTts(sessionId);
+      const ttsAc = new AbortController();
+      ttsAbortBySession.set(sessionId, ttsAc);
+      await streamAssistantTts({
+        sessionId,
+        text: out.lastAssistantText,
+        signal: ttsAc.signal,
+        redisPublish,
+      });
 
-    await prisma.message.create({
-      data: { sessionId, role: "assistant", content: "(streamed; see events)" },
-    });
+      await prisma.message.create({
+        data: { sessionId, role: "assistant", content: "(streamed; see events)" },
+      });
+    } catch (err) {
+      await reportAgentPipelineError(sessionId, err, redisPublish);
+    } finally {
+      ttsAbortBySession.delete(sessionId);
+    }
     return;
   }
 
   if (type === "ping") {
-    await emitEvent(sessionId, { type: "system", payload: { message: "pong", level: "info" } }, redisPublish, broadcast);
+    await emitEvent(sessionId, { type: "system", payload: { message: "pong", level: "info" } }, redisPublish);
     return;
   }
 }

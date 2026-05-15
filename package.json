@@ -4,7 +4,7 @@
   "packageManager": "pnpm@9.15.0",
   "scripts": {
     "build": "pnpm -r run build",
-    "dev": "pnpm run --parallel dev:web dev:gateway dev:worker",
+    "dev": "pnpm --parallel --filter @hal/web --filter @hal/gateway --filter @hal/worker dev",
     "dev:web": "pnpm --filter @hal/web dev",
     "dev:gateway": "pnpm --filter @hal/gateway dev",
     "dev:worker": "pnpm --filter @hal/worker dev",

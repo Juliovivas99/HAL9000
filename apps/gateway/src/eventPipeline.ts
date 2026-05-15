@@ -9,8 +9,7 @@ function channelForSession(sessionId: string) {
 export async function persistAndBroadcast(
   sessionId: string,
   event: AgentEvent,
-  redisPublish: (channel: string, message: string) => Promise<number>,
-  broadcast: (sessionId: string, raw: string) => void
+  redisPublish: (channel: string, message: string) => Promise<number>
 ) {
   await appendAgentEvent({
     sessionId,
@@ -19,15 +18,16 @@ export async function persistAndBroadcast(
     type: event.type,
     payload: event.payload,
   });
+  // Fan-out to WebSocket clients happens only via Redis `pmessage` → `broadcast`
+  // in the gateway process. Avoid calling `broadcast` here or every client receives
+  // the same event twice (direct send + subscriber echo on the same node).
   await redisPublish(channelForSession(sessionId), JSON.stringify(event));
-  broadcast(sessionId, JSON.stringify(event));
 }
 
 export async function emitEvent(
   sessionId: string,
   partial: Omit<AgentEvent, "seq" | "ts" | "v" | "sessionId"> & { v?: 1; sessionId?: string },
-  redisPublish: (channel: string, message: string) => Promise<number>,
-  broadcast: (sessionId: string, raw: string) => void
+  redisPublish: (channel: string, message: string) => Promise<number>
 ) {
   const seq = await nextEventSeq(sessionId);
   const event = AgentEventSchema.parse({
@@ -37,5 +37,5 @@ export async function emitEvent(
     seq,
     ts: new Date().toISOString(),
   });
-  await persistAndBroadcast(sessionId, event, redisPublish, broadcast);
+  await persistAndBroadcast(sessionId, event, redisPublish);
 }

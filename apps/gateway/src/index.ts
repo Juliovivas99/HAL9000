@@ -111,17 +111,19 @@ wss.on("connection", async (socket, req) => {
   }
 
   socket.on("message", async (data) => {
+    let rawPreview: string | undefined;
     try {
       const text = typeof data === "string" ? data : data.toString("utf8");
+      rawPreview = text.length > 800 ? `${text.slice(0, 800)}…` : text;
       const msg = JSON.parse(text) as Record<string, unknown>;
       await handleClientMessage({
         msg,
         sessionId,
         redisPublish: (channel, message) => redisPublisher.publish(channel, message),
-        broadcast,
       });
-    } catch (e) {
-      log.error({ e }, "ws message error");
+    } catch (err) {
+      // Use `err` (not `e`) so Pino's error serializer prints message/stack.
+      log.error({ err, sessionId, rawPreview }, "ws message error");
     }
   });
 
