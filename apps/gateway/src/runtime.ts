@@ -5,7 +5,7 @@ import type { BrowserCommand } from "@hal/browser-runtime";
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
 
 /** BullMQ requires `maxRetriesPerRequest: null` on ioredis connections it uses. */
-const redisConnection = { maxRetriesPerRequest: null as const };
+const redisConnection = { maxRetriesPerRequest: null };
 
 export const redis = new Redis(REDIS_URL, redisConnection);
 export const redisPublisher = new Redis(REDIS_URL, redisConnection);
