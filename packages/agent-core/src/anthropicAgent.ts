@@ -1,98 +1,12 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { AgentEvent } from "@hal/events";
-import { getToolDefinition } from "@hal/tools";
+import { getToolDefinition, toAnthropicTools } from "@hal/tools";
 import type { ToolExecutor, EmitFn } from "./openaiAgent.js";
-
-const ANTHROPIC_TOOLS: Anthropic.Tool[] = [
-  {
-    name: "web_search",
-    description: "Search the public web for a query.",
-    input_schema: {
-      type: "object",
-      properties: { query: { type: "string" } },
-      required: ["query"],
-    },
-  },
-  {
-    name: "memory_append",
-    description: "Append a durable note to session scratchpad.",
-    input_schema: {
-      type: "object",
-      properties: { note: { type: "string" } },
-      required: ["note"],
-    },
-  },
-  {
-    name: "browser_goto",
-    description: "Open a URL in a controlled browser session.",
-    input_schema: {
-      type: "object",
-      properties: {
-        browserSessionId: { type: "string" },
-        url: { type: "string" },
-      },
-      required: ["browserSessionId", "url"],
-    },
-  },
-  {
-    name: "browser_click",
-    description: "Click an element via CSS selector.",
-    input_schema: {
-      type: "object",
-      properties: {
-        browserSessionId: { type: "string" },
-        selector: { type: "string" },
-      },
-      required: ["browserSessionId", "selector"],
-    },
-  },
-  {
-    name: "browser_fill",
-    description: "Fill an input via CSS selector.",
-    input_schema: {
-      type: "object",
-      properties: {
-        browserSessionId: { type: "string" },
-        selector: { type: "string" },
-        value: { type: "string" },
-      },
-      required: ["browserSessionId", "selector", "value"],
-    },
-  },
-  {
-    name: "browser_screenshot",
-    description: "Capture a PNG screenshot of the current page.",
-    input_schema: {
-      type: "object",
-      properties: {
-        browserSessionId: { type: "string" },
-        fullPage: { type: "boolean" },
-      },
-      required: ["browserSessionId"],
-    },
-  },
-  {
-    name: "browser_extract",
-    description: "Extract visible text from the page or a selector.",
-    input_schema: {
-      type: "object",
-      properties: {
-        browserSessionId: { type: "string" },
-        selector: { type: "string" },
-      },
-      required: ["browserSessionId"],
-    },
-  },
-  {
-    name: "browser_close",
-    description: "Close a browser session and release resources.",
-    input_schema: {
-      type: "object",
-      properties: { browserSessionId: { type: "string" } },
-      required: ["browserSessionId"],
-    },
-  },
-];
+import {
+  DEFAULT_MAX_TOOL_ROUNDS,
+  finalizeAgentLoop,
+  withLlmRetry,
+} from "./agentLoopCommon.js";
 
 export type AnthropicAgentLoopInput = {
   client: Anthropic;
@@ -108,43 +22,68 @@ export type AnthropicAgentLoopInput = {
 };
 
 export async function runAnthropicAgentLoop(input: AnthropicAgentLoopInput): Promise<{ lastAssistantText: string }> {
-  const maxRounds = input.maxToolRounds ?? 16;
+  const maxRounds = input.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
+  const tools = toAnthropicTools();
   const conversation = [...input.messages];
   let lastAssistantText = "";
+  let completedNaturally = false;
 
   for (let round = 0; round < maxRounds; round++) {
     if (input.signal.aborted) break;
 
-    const t0 = Date.now();
-    const stream = input.client.messages.stream({
-      model: input.model,
-      max_tokens: 4096,
-      system: input.systemPrompt,
-      tools: ANTHROPIC_TOOLS,
-      messages: conversation,
-    });
-
     let assistantText = "";
+    let final: Anthropic.Message;
+    const t0 = Date.now();
 
-    for await (const event of stream) {
-      if (event.type === "content_block_delta") {
-        const delta = event.delta;
-        if (delta.type === "text_delta" && delta.text) {
-          assistantText += delta.text;
-          await input.emit({
-            v: 1,
-            sessionId: input.sessionId,
-            runId: input.runId,
-            type: "token_delta",
-            payload: { text: delta.text },
-          } as AgentEvent);
-        }
-      }
+    try {
+      final = await withLlmRetry(
+        async () => {
+          assistantText = "";
+          const stream = input.client.messages.stream({
+            model: input.model,
+            max_tokens: 4096,
+            system: input.systemPrompt,
+            tools,
+            messages: conversation,
+          });
+
+          for await (const event of stream) {
+            if (input.signal.aborted) break;
+            if (event.type === "content_block_delta") {
+              const delta = event.delta;
+              if (delta.type === "text_delta" && delta.text) {
+                assistantText += delta.text;
+                await input.emit({
+                  v: 1,
+                  sessionId: input.sessionId,
+                  runId: input.runId,
+                  type: "token_delta",
+                  payload: { text: delta.text },
+                } as AgentEvent);
+              }
+            }
+          }
+
+          return stream.finalMessage();
+        },
+        { signal: input.signal }
+      );
+    } catch (err) {
+      if (input.signal.aborted) break;
+      const message = err instanceof Error ? err.message : String(err);
+      await input.emit({
+        v: 1,
+        sessionId: input.sessionId,
+        runId: input.runId,
+        type: "error",
+        payload: { code: "llm_stream_error", message },
+      } as AgentEvent);
+      break;
     }
 
-    const final = await stream.finalMessage();
-    const latencyMs = Date.now() - t0;
+    if (input.signal.aborted) break;
 
+    const latencyMs = Date.now() - t0;
     await input.emit({
       v: 1,
       sessionId: input.sessionId,
@@ -172,6 +111,7 @@ export async function runAnthropicAgentLoop(input: AnthropicAgentLoopInput): Pro
         } as AgentEvent);
       }
       conversation.push({ role: "assistant", content: final.content });
+      completedNaturally = true;
       break;
     }
 
@@ -188,19 +128,22 @@ export async function runAnthropicAgentLoop(input: AnthropicAgentLoopInput): Pro
     const toolResults: Anthropic.ToolResultBlockParam[] = [];
 
     for (const tu of toolUses) {
-      const def = getToolDefinition(tu.name);
-      const validated = def ? def.parameters.safeParse(tu.input) : { success: false as const, error: { message: "unknown" } };
+      if (input.signal.aborted) break;
 
-      await input.emit({
-        v: 1,
-        sessionId: input.sessionId,
-        runId: input.runId,
-        type: "tool_call",
-        payload: { id: tu.id, name: tu.name, args: (tu.input ?? {}) as Record<string, unknown> },
-      } as AgentEvent);
+      const def = getToolDefinition(tu.name);
+      const validated = def
+        ? def.parameters.safeParse(tu.input)
+        : { success: false as const, error: { message: "unknown_tool" } };
 
       if (!def || !validated.success) {
-        const err = !def ? "unknown_tool" : !validated.success ? validated.error.message : "invalid";
+        const err = !def ? "unknown_tool" : validated.error!.message;
+        await input.emit({
+          v: 1,
+          sessionId: input.sessionId,
+          runId: input.runId,
+          type: "tool_call",
+          payload: { id: tu.id, name: tu.name, args: (tu.input ?? {}) as Record<string, unknown> },
+        } as AgentEvent);
         await input.emit({
           v: 1,
           sessionId: input.sessionId,
@@ -216,6 +159,14 @@ export async function runAnthropicAgentLoop(input: AnthropicAgentLoopInput): Pro
         });
         continue;
       }
+
+      await input.emit({
+        v: 1,
+        sessionId: input.sessionId,
+        runId: input.runId,
+        type: "tool_call",
+        payload: { id: tu.id, name: tu.name, args: validated.data as Record<string, unknown> },
+      } as AgentEvent);
 
       try {
         const result = await input.executeTool({
@@ -258,5 +209,12 @@ export async function runAnthropicAgentLoop(input: AnthropicAgentLoopInput): Pro
     conversation.push({ role: "user", content: toolResults });
   }
 
-  return { lastAssistantText };
+  return finalizeAgentLoop(input.emit, {
+    sessionId: input.sessionId,
+    runId: input.runId,
+    signal: input.signal,
+    completedNaturally,
+    maxRounds,
+    lastAssistantText,
+  });
 }

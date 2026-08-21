@@ -102,6 +102,18 @@ export function toOpenAITools() {
   }));
 }
 
+export function toAnthropicTools() {
+  return TOOL_DEFINITIONS.map((t) => ({
+    name: t.name,
+    description: t.description,
+    input_schema: zodToJsonSchema(t.parameters) as {
+      type: "object";
+      properties: Record<string, unknown>;
+      required?: string[];
+    },
+  }));
+}
+
 /** Minimal JSON-schema-like object for OpenAI tools (subset). */
 function zodToJsonSchema(schema: z.ZodType<unknown>): Record<string, unknown> {
   if (schema instanceof z.ZodObject) {
