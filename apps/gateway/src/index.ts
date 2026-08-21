@@ -4,7 +4,7 @@ import { WebSocketServer } from "ws";
 import { safeParseAgentEvent } from "@hal/events";
 import { replayEvents } from "@hal/db";
 import { prisma } from "@hal/db";
-import { handleClientMessage } from "./wsHandlers.js";
+import { handleClientMessage, abortSessionAgent, abortSessionTts } from "./wsHandlers.js";
 import { redisPublisher, redisSubscriber } from "./runtime.js";
 
 const log = pino({ level: process.env.LOG_LEVEL ?? "info" });
@@ -128,6 +128,8 @@ wss.on("connection", async (socket, req) => {
   });
 
   socket.on("close", () => {
+    abortSessionAgent(sessionId);
+    abortSessionTts(sessionId);
     set?.delete(client);
     if (set && set.size === 0) clientsBySession.delete(sessionId);
   });

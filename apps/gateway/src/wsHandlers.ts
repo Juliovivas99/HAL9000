@@ -2,12 +2,17 @@ import { randomUUID } from "node:crypto";
 import type { AgentEvent } from "@hal/events";
 import { AgentEventSchema } from "@hal/events";
 import { nextEventSeq, prisma } from "@hal/db";
-import { runAgentSession } from "@hal/agent-core";
+import { runAgentSession, type SessionMessage } from "@hal/agent-core";
 import { executeBrowserTool } from "./runtime.js";
 import { emitEvent, persistAndBroadcast } from "./eventPipeline.js";
 import { streamAssistantTts } from "./voiceTts.js";
+import type { ToolExecutor } from "@hal/agent-core";
 
 const ttsAbortBySession = new Map<string, AbortController>();
+const agentAbortBySession = new Map<string, AbortController>();
+const agentRunBySession = new Map<string, Promise<void>>();
+
+const DEFAULT_AGENT_RUN_TIMEOUT_MS = 300_000;
 
 async function reportAgentPipelineError(
   sessionId: string,
@@ -23,6 +28,32 @@ export function abortSessionTts(sessionId: string) {
   ttsAbortBySession.delete(sessionId);
 }
 
+export function abortSessionAgent(sessionId: string) {
+  agentAbortBySession.get(sessionId)?.abort();
+  agentAbortBySession.delete(sessionId);
+}
+
+async function preemptSessionRun(sessionId: string) {
+  abortSessionAgent(sessionId);
+  const existing = agentRunBySession.get(sessionId);
+  if (existing) {
+    await existing.catch(() => undefined);
+  }
+}
+
+async function loadPriorSessionMessages(sessionId: string): Promise<SessionMessage[]> {
+  const rows = await prisma.message.findMany({
+    where: { sessionId },
+    orderBy: { createdAt: "asc" },
+    select: { role: true, content: true },
+  });
+  return rows
+    .filter((row: { role: string; content: string }): row is { role: SessionMessage["role"]; content: string } =>
+      row.role === "user" || row.role === "assistant" || row.role === "scratchpad"
+    )
+    .map((row: { role: SessionMessage["role"]; content: string }) => ({ role: row.role, content: row.content }));
+}
+
 export function createToolExecutor(ctx: {
   sessionId: string;
   runId: string;
@@ -36,10 +67,10 @@ export function createToolExecutor(ctx: {
       note?: string;
     };
   }) => Promise<void>;
-}) {
+}): ToolExecutor {
   const { sessionId, runId, emitBrowserFrame } = ctx;
 
-  return async (t: { name: string; args: unknown }) => {
+  return async (t) => {
     const name = t.name;
     const args = t.args as Record<string, unknown>;
     const browserSessionId = String(args.browserSessionId ?? "default");
@@ -121,6 +152,126 @@ export function createToolExecutor(ctx: {
   };
 }
 
+async function runSerializedAgentTurn(input: {
+  sessionId: string;
+  runId: string;
+  providerName: "openai" | "anthropic";
+  model: string;
+  systemPrompt: string;
+  userText: string;
+  priorMessages: SessionMessage[];
+  redisPublish: (channel: string, message: string) => Promise<number>;
+  emitBrowserFrame: (input: {
+    runId?: string;
+    payload: {
+      browserSessionId: string;
+      url: string;
+      title?: string;
+      screenshotBase64?: string;
+      note?: string;
+    };
+  }) => Promise<void>;
+  withTts?: boolean;
+}) {
+  const {
+    sessionId,
+    runId,
+    providerName,
+    model,
+    systemPrompt,
+    userText,
+    priorMessages,
+    redisPublish,
+    emitBrowserFrame,
+    withTts = false,
+  } = input;
+
+  if (agentRunBySession.has(sessionId)) {
+    await emitEvent(
+      sessionId,
+      {
+        type: "error",
+        payload: { code: "agent_busy", message: "An agent run is already in progress for this session" },
+      },
+      redisPublish
+    );
+    return;
+  }
+
+  abortSessionAgent(sessionId);
+  abortSessionTts(sessionId);
+
+  const ac = new AbortController();
+  agentAbortBySession.set(sessionId, ac);
+  const timeoutMs = Number(process.env.AGENT_RUN_TIMEOUT_MS ?? DEFAULT_AGENT_RUN_TIMEOUT_MS);
+  const timeout = setTimeout(() => ac.abort(), timeoutMs);
+
+  const emitWrapped = async (ev: Omit<AgentEvent, "seq" | "ts"> & { seq?: number; ts?: string }) => {
+    const seq = await nextEventSeq(sessionId);
+    const full = AgentEventSchema.parse({
+      ...ev,
+      v: 1,
+      sessionId,
+      seq,
+      ts: new Date().toISOString(),
+    });
+    await persistAndBroadcast(sessionId, full, redisPublish);
+  };
+
+  const toolExec = createToolExecutor({ sessionId, runId, emitBrowserFrame });
+
+  const runPromise = (async () => {
+    try {
+      const out = await runAgentSession({
+        provider: providerName,
+        sessionId,
+        runId,
+        model,
+        systemPrompt,
+        userText,
+        priorMessages,
+        signal: ac.signal,
+        executeTool: toolExec,
+        emit: emitWrapped,
+      });
+
+      if (withTts && out.lastAssistantText.trim()) {
+        abortSessionTts(sessionId);
+        const ttsAc = new AbortController();
+        ttsAbortBySession.set(sessionId, ttsAc);
+        await streamAssistantTts({
+          sessionId,
+          text: out.lastAssistantText,
+          signal: ttsAc.signal,
+          redisPublish,
+        });
+      }
+
+      const assistantContent = out.lastAssistantText.trim() || "(no assistant text)";
+      await prisma.message.create({
+        data: { sessionId, role: "assistant", content: assistantContent },
+      });
+    } catch (err) {
+      await reportAgentPipelineError(sessionId, err, redisPublish);
+    } finally {
+      clearTimeout(timeout);
+      if (agentAbortBySession.get(sessionId) === ac) {
+        agentAbortBySession.delete(sessionId);
+      }
+      ttsAbortBySession.delete(sessionId);
+    }
+  })();
+
+  agentRunBySession.set(sessionId, runPromise);
+  try {
+    await runPromise;
+  } finally {
+    if (agentRunBySession.get(sessionId) === runPromise) {
+      agentRunBySession.delete(sessionId);
+    }
+  }
+}
+
 export async function handleClientMessage(input: {
   msg: Record<string, unknown>;
   sessionId: string;
@@ -170,22 +321,11 @@ export async function handleClientMessage(input: {
       persona?.systemPrompt ??
       "You are HAL-Agent: a careful, tool-using assistant. Prefer tools for web/browser tasks. Be concise.";
 
+    const priorMessages = await loadPriorSessionMessages(sessionId);
     await prisma.message.create({ data: { sessionId, role: "user", content: `[voice] ${text}` } });
     await emitEvent(sessionId, { type: "user_message", payload: { text } }, redisPublish);
 
-    const emitWrapped = async (ev: Omit<AgentEvent, "seq" | "ts"> & { seq?: number; ts?: string }) => {
-      const seq = await nextEventSeq(sessionId);
-      const full = AgentEventSchema.parse({
-        ...ev,
-        v: 1,
-        sessionId,
-        seq,
-        ts: new Date().toISOString(),
-      });
-      await persistAndBroadcast(sessionId, full, redisPublish);
-    };
-
-    const emitBrowserFrame = async (input: {
+    const emitBrowserFrame = async (frameInput: {
       runId?: string;
       payload: {
         browserSessionId: string;
@@ -202,46 +342,25 @@ export async function handleClientMessage(input: {
         seq,
         ts: new Date().toISOString(),
         type: "browser_frame",
-        runId: input.runId,
-        payload: input.payload,
+        runId: frameInput.runId,
+        payload: frameInput.payload,
       });
       await persistAndBroadcast(sessionId, full, redisPublish);
     };
 
-    const toolExec = createToolExecutor({ sessionId, runId, emitBrowserFrame });
-
-    try {
-      const ac = new AbortController();
-      const out = await runAgentSession({
-        provider: providerName,
-        sessionId,
-        runId,
-        model,
-        systemPrompt,
-        userText: text,
-        signal: ac.signal,
-        executeTool: async (t) => toolExec({ name: t.name, args: t.args }),
-        emit: emitWrapped,
-      });
-
-      abortSessionTts(sessionId);
-      const ttsAc = new AbortController();
-      ttsAbortBySession.set(sessionId, ttsAc);
-      await streamAssistantTts({
-        sessionId,
-        text: out.lastAssistantText,
-        signal: ttsAc.signal,
-        redisPublish,
-      });
-
-      await prisma.message.create({
-        data: { sessionId, role: "assistant", content: "(streamed; see events)" },
-      });
-    } catch (err) {
-      await reportAgentPipelineError(sessionId, err, redisPublish);
-    } finally {
-      ttsAbortBySession.delete(sessionId);
-    }
+    await preemptSessionRun(sessionId);
+    await runSerializedAgentTurn({
+      sessionId,
+      runId,
+      providerName,
+      model,
+      systemPrompt,
+      userText: text,
+      priorMessages,
+      redisPublish,
+      emitBrowserFrame,
+      withTts: true,
+    });
     return;
   }
 
@@ -269,22 +388,11 @@ export async function handleClientMessage(input: {
       }
     }
 
+    const priorMessages = await loadPriorSessionMessages(sessionId);
     await prisma.message.create({ data: { sessionId, role: "user", content: userText } });
     await emitEvent(sessionId, { type: "user_message", payload: { text: userText } }, redisPublish);
 
-    const emitWrapped = async (ev: Omit<AgentEvent, "seq" | "ts"> & { seq?: number; ts?: string }) => {
-      const seq = await nextEventSeq(sessionId);
-      const full = AgentEventSchema.parse({
-        ...ev,
-        v: 1,
-        sessionId,
-        seq,
-        ts: new Date().toISOString(),
-      });
-      await persistAndBroadcast(sessionId, full, redisPublish);
-    };
-
-    const emitBrowserFrame = async (input: {
+    const emitBrowserFrame = async (frameInput: {
       runId?: string;
       payload: {
         browserSessionId: string;
@@ -301,46 +409,25 @@ export async function handleClientMessage(input: {
         seq,
         ts: new Date().toISOString(),
         type: "browser_frame",
-        runId: input.runId,
-        payload: input.payload,
+        runId: frameInput.runId,
+        payload: frameInput.payload,
       });
       await persistAndBroadcast(sessionId, full, redisPublish);
     };
 
-    const toolExec = createToolExecutor({ sessionId, runId, emitBrowserFrame });
-
-    try {
-      const ac = new AbortController();
-      const out = await runAgentSession({
-        provider: providerName,
-        sessionId,
-        runId,
-        model,
-        systemPrompt,
-        userText,
-        signal: ac.signal,
-        executeTool: async (t) => toolExec({ name: t.name, args: t.args }),
-        emit: emitWrapped,
-      });
-
-      abortSessionTts(sessionId);
-      const ttsAc = new AbortController();
-      ttsAbortBySession.set(sessionId, ttsAc);
-      await streamAssistantTts({
-        sessionId,
-        text: out.lastAssistantText,
-        signal: ttsAc.signal,
-        redisPublish,
-      });
-
-      await prisma.message.create({
-        data: { sessionId, role: "assistant", content: "(streamed; see events)" },
-      });
-    } catch (err) {
-      await reportAgentPipelineError(sessionId, err, redisPublish);
-    } finally {
-      ttsAbortBySession.delete(sessionId);
-    }
+    await preemptSessionRun(sessionId);
+    await runSerializedAgentTurn({
+      sessionId,
+      runId,
+      providerName,
+      model,
+      systemPrompt,
+      userText,
+      priorMessages,
+      redisPublish,
+      emitBrowserFrame,
+      withTts: true,
+    });
     return;
   }
 

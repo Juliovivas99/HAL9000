@@ -2,6 +2,11 @@ import type { AgentEvent } from "@hal/events";
 import OpenAI from "openai";
 import { toOpenAITools } from "@hal/tools";
 import { getToolDefinition } from "@hal/tools";
+import {
+  DEFAULT_MAX_TOOL_ROUNDS,
+  finalizeAgentLoop,
+  withLlmRetry,
+} from "./agentLoopCommon.js";
 
 export type EmitFn = (event: Omit<AgentEvent, "seq" | "ts"> & { seq?: number; ts?: string }) => Promise<void> | void;
 
@@ -27,51 +32,77 @@ export type OpenAiAgentLoopInput = {
 };
 
 export async function runOpenAiAgentLoop(input: OpenAiAgentLoopInput): Promise<{ lastAssistantText: string }> {
-  const maxRounds = input.maxToolRounds ?? 16;
+  const maxRounds = input.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
   const tools = toOpenAITools();
   const conversation = [...input.messages];
   let lastAssistantText = "";
+  let completedNaturally = false;
 
   for (let round = 0; round < maxRounds; round++) {
     if (input.signal.aborted) break;
 
-    const stream = await input.client.chat.completions.create({
-      model: input.model,
-      stream: true,
-      tools,
-      tool_choice: "auto",
-      messages: [{ role: "system", content: input.systemPrompt }, ...conversation],
-    });
-
     let assistant = "";
     const toolCallBuffers = new Map<number, { id?: string; name?: string; args: string }>();
-
     const t0 = Date.now();
-    for await (const part of stream) {
-      const choice = part.choices[0];
-      if (!choice) continue;
-      const delta = choice.delta;
-      if (delta.content) {
-        assistant += delta.content;
-        await input.emit({
-          v: 1,
-          sessionId: input.sessionId,
-          runId: input.runId,
-          type: "token_delta",
-          payload: { text: delta.content },
-        } as AgentEvent);
-      }
-      if (delta.tool_calls) {
-        for (const tc of delta.tool_calls) {
-          const idx = tc.index ?? 0;
-          const cur = toolCallBuffers.get(idx) ?? { args: "" };
-          if (tc.id) cur.id = tc.id;
-          if (tc.function?.name) cur.name = tc.function.name;
-          if (tc.function?.arguments) cur.args += tc.function.arguments;
-          toolCallBuffers.set(idx, cur);
-        }
-      }
+
+    try {
+      await withLlmRetry(
+        async () => {
+          assistant = "";
+          toolCallBuffers.clear();
+
+          const stream = await input.client.chat.completions.create({
+            model: input.model,
+            stream: true,
+            tools,
+            tool_choice: "auto",
+            messages: [{ role: "system", content: input.systemPrompt }, ...conversation],
+          });
+
+          for await (const part of stream) {
+            if (input.signal.aborted) break;
+
+            const choice = part.choices[0];
+            if (!choice) continue;
+            const delta = choice.delta;
+            if (delta.content) {
+              assistant += delta.content;
+              await input.emit({
+                v: 1,
+                sessionId: input.sessionId,
+                runId: input.runId,
+                type: "token_delta",
+                payload: { text: delta.content },
+              } as AgentEvent);
+            }
+            if (delta.tool_calls) {
+              for (const tc of delta.tool_calls) {
+                const idx = tc.index ?? 0;
+                const cur = toolCallBuffers.get(idx) ?? { args: "" };
+                if (tc.id) cur.id = tc.id;
+                if (tc.function?.name) cur.name = tc.function.name;
+                if (tc.function?.arguments) cur.args += tc.function.arguments;
+                toolCallBuffers.set(idx, cur);
+              }
+            }
+          }
+        },
+        { signal: input.signal }
+      );
+    } catch (err) {
+      if (input.signal.aborted) break;
+      const message = err instanceof Error ? err.message : String(err);
+      await input.emit({
+        v: 1,
+        sessionId: input.sessionId,
+        runId: input.runId,
+        type: "error",
+        payload: { code: "llm_stream_error", message },
+      } as AgentEvent);
+      break;
     }
+
+    if (input.signal.aborted) break;
 
     const latencyMs = Date.now() - t0;
     await input.emit({
@@ -99,6 +130,7 @@ export async function runOpenAiAgentLoop(input: OpenAiAgentLoopInput): Promise<{
         } as AgentEvent);
         conversation.push({ role: "assistant", content: assistant });
       }
+      completedNaturally = true;
       break;
     }
 
@@ -121,13 +153,34 @@ export async function runOpenAiAgentLoop(input: OpenAiAgentLoopInput): Promise<{
     });
 
     for (const call of finishedCalls) {
+      if (input.signal.aborted) break;
+
       const name = call.name!;
       const id = call.id!;
-      let args: unknown = {};
+      let args: unknown;
       try {
         args = JSON.parse(call.args || "{}");
       } catch {
-        args = {};
+        await input.emit({
+          v: 1,
+          sessionId: input.sessionId,
+          runId: input.runId,
+          type: "tool_call",
+          payload: { id, name, args: {} },
+        } as AgentEvent);
+        await input.emit({
+          v: 1,
+          sessionId: input.sessionId,
+          runId: input.runId,
+          type: "tool_result",
+          payload: { id, name, ok: false, error: "invalid_tool_args_json" },
+        } as AgentEvent);
+        conversation.push({
+          role: "tool",
+          tool_call_id: id,
+          content: JSON.stringify({ ok: false, error: "invalid_tool_args_json" }),
+        });
+        continue;
       }
 
       const def = getToolDefinition(name);
@@ -224,5 +277,12 @@ export async function runOpenAiAgentLoop(input: OpenAiAgentLoopInput): Promise<{
     }
   }
 
-  return { lastAssistantText };
+  return finalizeAgentLoop(input.emit, {
+    sessionId: input.sessionId,
+    runId: input.runId,
+    signal: input.signal,
+    completedNaturally,
+    maxRounds,
+    lastAssistantText,
+  });
 }
